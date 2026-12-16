@@ -553,7 +553,12 @@ async def handle_mentions(mk_client, me):
         
         reply_text = ""
         
-        if note.get('user', {}).get('isBot') or note.get('user', {}).get('id') == me.get('id') or note.get('myReplyId'):
+        if (
+            note.get('user', {}).get('isBot')
+            or note.get('user', {}).get('id') == me.get('id')
+            or note.get('myReplyId')
+            or (note.get('repliesCount') or 0) > 0
+        ):
             continue
         
         user_input = (note.get('text') or "").replace(f"@{me.get('username')}", "").strip()
