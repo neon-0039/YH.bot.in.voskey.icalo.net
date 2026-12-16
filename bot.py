@@ -89,6 +89,31 @@ def contains_forbidden_in_post(text: str) -> bool:
         return True
     return False
 
+
+def is_manual_execution():
+    if os.environ.get('GITHUB_EVENT_NAME') != 'repository_dispatch':
+        return True
+
+    event_path = os.environ.get('GITHUB_EVENT_PATH')
+    if not event_path:
+        print("⚠️ GitHub event payload path is unavailable; treating repository_dispatch as automatic.")
+        return False
+
+    try:
+        with open(event_path, 'r', encoding='utf-8') as event_file:
+            event = json.load(event_file)
+    except (OSError, json.JSONDecodeError) as error:
+        print(f"⚠️ GitHub event payload could not be read; treating repository_dispatch as automatic: {error}")
+        return False
+
+    if not isinstance(event, dict):
+        print("⚠️ GitHub event payload is not an object; treating repository_dispatch as automatic.")
+        return False
+
+    event_type = event.get('action') or event.get('event_type')
+    return event_type != 'a_bot'
+
+
 # ================================
 # 🔑 APIキー管理（時間切替）
 # ================================
@@ -107,6 +132,9 @@ def initialize_api_keys():
 
 api_config = initialize_api_keys()
 current_key = api_config["currentKey"]
+DAILY_BRAIN_CANDIDATE_LIMIT = 100
+_last_brain_prune_date = None
+_brain_needs_save = False
 
 # ================================
 # 🤖 Misskey初期化
@@ -544,6 +572,10 @@ def format_minamitorishima_data(data):
 # 🧠 脳データ読み込み
 # ================================
 async def load_brain_from_drive(drive):
+    global _last_brain_prune_date, _brain_needs_save
+
+    _last_brain_prune_date = None
+    _brain_needs_save = False
     print("=== MARKOV MODE DEBUG ===")
     file_id = os.environ.get('GDRIVE_FILE_ID', '').strip() if os.environ.get('GDRIVE_FILE_ID') else None
     print(f'GDRIVE_FILE_ID: "{file_id}"')
@@ -582,15 +614,30 @@ async def load_brain_from_drive(drive):
         # JSON復元
         try:
             parsed = json.loads(raw_data.strip())
-            # 新形式（version:2）かどうかを判定
-            if isinstance(parsed, dict) and parsed.get("version") == 2 and isinstance(parsed.get("data"), dict):
-                brain_data = parsed.get("data", {})
-                print(f"✅ 2-gram 脳データ (version 2) を読み込みました。語彙数: {len(brain_data)}")
-                return brain_data
-            else:
-                # 旧形式（おそらく 1-gram）を検出した場合は、誤って使用しないため空の2-gramとして扱う
-                print("⚠️ 旧形式の脳データが見つかりました。安全のため新しい2-gram脳を空で作成します。")
-                return {}
+            if (
+                isinstance(parsed, dict)
+                and parsed.get("version") == 5
+                and isinstance(parsed.get("data"), dict)
+            ):
+                stored_data = parsed["data"]
+                is_third_order = all(
+                    isinstance(key, str) and len(key.split('\x1f')) == 3
+                    for key in stored_data
+                )
+                if is_third_order:
+                    brain_data = normalize_brain(stored_data)
+                    _last_brain_prune_date = parsed.get("last_prune_date")
+                    _brain_needs_save = brain_data != stored_data
+                    print(
+                        f"✅ 3次脳データを読み込みました。"
+                        f"組み合わせ数: {len(brain_data)}"
+                    )
+                    return brain_data
+
+            print("⚠️ 3次形式ではない脳データのため、全データをリセットします。")
+            _last_brain_prune_date = None
+            _brain_needs_save = True
+            return {}
         except json.JSONDecodeError as p_err:
             print(f"🚨 JSONパースエラー: {str(p_err)}")
             print(f"受信データ冒頭: {raw_data[:100]}")
@@ -601,43 +648,95 @@ async def load_brain_from_drive(drive):
         return {}
         
 # ================================
-# 📚 脳学習（改良版：2-gram 対応、NG除外）
+# 📚 脳学習（3語履歴、候補ごとの出現回数、NG除外）
 # ================================
+def normalize_brain(brain):
+    normalized = {}
+
+    if not isinstance(brain, dict):
+        return normalized
+
+    for key, candidates in brain.items():
+        if isinstance(candidates, list):
+            counts = {}
+            for candidate in candidates:
+                if isinstance(candidate, str):
+                    counts[candidate] = counts.get(candidate, 0) + 1
+        elif isinstance(candidates, dict):
+            counts = {
+                candidate: count
+                for candidate, count in candidates.items()
+                if isinstance(candidate, str)
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+                and count > 0
+            }
+        else:
+            continue
+
+        if counts:
+            normalized[key] = counts
+
+    return normalized
+
+
+def prune_brain_candidates_during_window(brain):
+    global _last_brain_prune_date
+
+    jst_now = datetime.now(timezone.utc) + timedelta(hours=9)
+    today = jst_now.strftime('%Y-%m-%d')
+    if jst_now.hour != 0 or jst_now.minute > 45 or _last_brain_prune_date == today:
+        return brain, False
+
+    pruned = {}
+    removed_count = 0
+    for key, candidates in brain.items():
+        ranked = sorted(candidates.items(), key=lambda item: (-item[1], item[0]))
+        pruned[key] = dict(ranked[:DAILY_BRAIN_CANDIDATE_LIMIT])
+        removed_count += max(0, len(candidates) - DAILY_BRAIN_CANDIDATE_LIMIT)
+
+    _last_brain_prune_date = today
+    print(
+        f"🧹 日次整理: 各組み合わせの候補を上位"
+        f"{DAILY_BRAIN_CANDIDATE_LIMIT}語まで保持し、{removed_count}候補を削除しました。"
+    )
+    return pruned, True
+
+
 def learn_brain(brain, words):
     """
-    brain のキーは 'w1\\x1fw2' という文字列（内部区切りは ASCII unit separator）で 2-gram を表す。
-    例: key = f"{w1}\\x1f{w2}" -> 候補リストに w3 を追加
+    brain のキーは直前3語を ASCII unit separator で連結した文字列。
+    候補語ごとの出現回数を記録する。
 
     変更点:
     - NG_PATTERN に一致する単語や URL を含む投稿から抽出された単語は学習に登録しない。
     """
-    if not words or len(words) < 3:
+    brain = normalize_brain(brain)
+    if not words or len(words) < 4:
         return brain
     
-    for i in range(len(words) - 2):
+    for i in range(len(words) - 3):
         w1 = words[i]
         w2 = words[i + 1]
         w3 = words[i + 2]
+        w4 = words[i + 3]
 
         # NGチェック：いずれかが禁止パターンに一致したら登録しない
-        if NG_PATTERN.search(w1) or NG_PATTERN.search(w2) or NG_PATTERN.search(w3):
+        if any(NG_PATTERN.search(word) for word in (w1, w2, w3, w4)):
             continue
         # URLスキームを含む単語は除外（念のため）
-        if contains_http_scheme(w1) or contains_http_scheme(w2) or contains_http_scheme(w3):
+        if any(contains_http_scheme(word) for word in (w1, w2, w3, w4)):
             continue
         # 記号のみのトークンも除外
-        if is_symbol(w1) or is_symbol(w2) or is_symbol(w3):
+        if any(is_symbol(word) for word in (w1, w2, w3, w4)):
             continue
         
-        key = f"{w1}\x1f{w2}"
+        key = f"{w1}\x1f{w2}\x1f{w3}"
         
         if key not in brain:
-            brain[key] = []
-        
-        brain[key].append(w3)
-        
-        if len(brain[key]) > 10000:
-            brain[key].pop(0)
+            brain[key] = {}
+
+        brain[key][w4] = brain[key].get(w4, 0) + 1
     
     return brain
 
@@ -651,9 +750,11 @@ async def save_brain_to_drive(drive, brain):
         return False
     
     try:
+        brain = normalize_brain(brain)
         # 新形式としてラップして保存する
         payload_obj = {
-            "version": 2,
+            "version": 5,
+            "last_prune_date": _last_brain_prune_date,
             "data": brain
         }
         payload = json.dumps(payload_obj, ensure_ascii=False, indent=2)
@@ -889,8 +990,13 @@ async def generate_weather_report(mode, locations):
     pm_idx = base_hour + 15
     
     try:
-        response = requests.get(url)
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
         data = response.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(data.get("reason", "Open-Meteo API error"))
+        if not isinstance(data, (dict, list)):
+            raise ValueError("Unexpected Open-Meteo response format")
         results = data if isinstance(data, list) else [data]
         
         def get_emoji(code):
@@ -931,14 +1037,39 @@ async def generate_weather_report(mode, locations):
         for region in locations:
             report += f"【{region}】\n"
             for loc in locations[region]:
-                h = results[current_index]["hourly"]
-                am_emoji = get_emoji(h["weathercode"][am_idx])
-                am_temp = round(h["temperature_2m"][am_idx])
-                pm_emoji = get_emoji(h["weathercode"][pm_idx])
-                pm_temp = round(h["temperature_2m"][pm_idx])
-                day_prob = max(h["precipitation_probability"][base_hour:base_hour + 24])
-                
-                report += f"{loc['name']}: {am_emoji}{am_temp}℃→{pm_emoji}{pm_temp}℃ ({day_prob}%)\n"
+                try:
+                    point_result = results[current_index]
+                    if not isinstance(point_result, dict) or point_result.get("error"):
+                        reason = point_result.get("reason", "地点データなし") if isinstance(point_result, dict) else "地点データなし"
+                        raise ValueError(reason)
+
+                    hourly = point_result["hourly"]
+                    weather_codes = hourly["weathercode"]
+                    temperatures = hourly["temperature_2m"]
+                    probabilities = hourly["precipitation_probability"]
+                    if (
+                        len(weather_codes) <= max(am_idx, pm_idx)
+                        or len(temperatures) <= max(am_idx, pm_idx)
+                        or len(probabilities) < base_hour + 24
+                    ):
+                        raise ValueError("必要な時間別データが不足しています")
+
+                    am_emoji = get_emoji(weather_codes[am_idx])
+                    am_temp = round(temperatures[am_idx])
+                    pm_emoji = get_emoji(weather_codes[pm_idx])
+                    pm_temp = round(temperatures[pm_idx])
+                    day_probabilities = [
+                        value for value in probabilities[base_hour:base_hour + 24]
+                        if isinstance(value, (int, float))
+                    ]
+                    if not day_probabilities:
+                        raise ValueError("降水確率データがありません")
+                    day_prob = max(day_probabilities)
+
+                    report += f"{loc['name']}: {am_emoji}{am_temp}℃→{pm_emoji}{pm_temp}℃ ({day_prob}%)\n"
+                except (IndexError, KeyError, OverflowError, TypeError, ValueError) as e:
+                    print(f"⚠️ {loc.get('name', '名称不明')}の天気データを利用できません: {e}")
+                    report += f"{loc.get('name', '名称不明')}: 取得不可\n"
                 current_index += 1
             report += "\n"
     
@@ -951,9 +1082,49 @@ async def generate_weather_report(mode, locations):
 # ================================
 # 🧹 脳クリーニング
 # ================================
+def is_valid_brain_word(word):
+    return (
+        isinstance(word, str) and
+        '\n' not in word and
+        '\\n' not in word and
+        '　' not in word and
+        '@' not in word and
+        'ほのか' not in word and
+        'イラマ' not in word and
+        '<' not in word and
+        '\\' not in word and
+        'small' not in word and
+        'color' not in word and
+        '\\u' not in word and
+        '[' not in word and
+        ']' not in word and
+        'y=' not in word and
+        'x=' not in word and
+        '$' not in word and
+        '>' not in word and
+        'Shi' not in word and
+        '/' not in word and
+        '​' not in word and
+        'center' not in word and
+        '(+' not in word and
+        '(-' not in word and
+        not bool(re.match(r'^:[a-zA-Z0-9_]+:$', word)) and
+        not bool(re.search(r':[a-zA-Z0-9_]+:', word)) and
+        not bool(re.search(r'\?{3,}', word)) and
+        not bool(re.search(r'[^\u0000-\u0039\u4E00-\u9FFF\u3040-\u309F\u30A0-\uFF9F\s、。！？w…ー・]', word)) and
+        not bool(re.search(r'[\uD800-\uDBFF]', word)) and
+        not bool(re.search(r'[\uDC00-\uDCFF]', word)) and
+        word.strip() != ""
+    )
+
+
 def clean_brain(brain):
     print("🧹 脳のクリーニング中...")
-    
+
+    normalized = normalize_brain(brain)
+    brain.clear()
+    brain.update(normalized)
+
     keys_to_delete = []
     
     for key in list(brain.keys()):
@@ -992,44 +1163,14 @@ def clean_brain(brain):
             bool(re.search(r'emoji|code|image|html', key, re.IGNORECASE))
         )
         
-        word_list = brain.get(key, [])
-        
-        if isinstance(word_list, list):
-            brain[key] = [
-                w for w in word_list if isinstance(w, str) and
-                '\n' not in w and
-                '\\n' not in w and
-                '　' not in w and
-                '@' not in w and
-                'ほのか'not in w and
-                'イラマ'not in w and
-                '<' not in w and
-                '\\' not in w and
-                'small' not in w and
-                'color' not in w and
-                '\\u' not in w and
-                '[' not in w and
-                ']' not in w and
-                'y=' not in w and
-                'x=' not in w and
-                '$' not in w and
-                '>' not in w and
-                'Shi' not in w and
-                '/' not in w and
-                '​' not in w and
-                'center' not in w and
-                '(+' not in w and
-                '(-' not in w and
-                not bool(re.match(r'^:[a-zA-Z0-9_]+:$', w)) and
-                not bool(re.search(r':[a-zA-Z0-9_]+:', w)) and
-                not bool(re.search(r'\?{3,}', w)) and
-                not bool(re.search(r'[^\u0000-\u0039\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uFF65-\uFF9F\s、。！？w…ー・]', w)) and
-                not bool(re.search(r'[\uD800-\uDBFF]', w)) and
-                not bool(re.search(r'[\uDC00-\uDCFF]', w)) and
-                w.strip() != ""
-            ]
-        
-        if is_invalid_key or not brain.get(key) or len(brain.get(key, [])) == 0:
+        word_counts = brain.get(key, {})
+        brain[key] = {
+            word: count
+            for word, count in word_counts.items()
+            if is_valid_brain_word(word)
+        }
+
+        if is_invalid_key or not brain.get(key):
             keys_to_delete.append(key)
     
     for key in keys_to_delete:
@@ -1039,20 +1180,17 @@ def clean_brain(brain):
     return brain
 
 # ================================
-# 🧠 マルコフ生成（メイン版：2-gram 対応）
+# 🧠 マルコフ生成（3次・2次・1次）
 # ================================
 def generate_markov(words, brain):
     """
-    2-gram を基盤にしつつ、生成時に内部で 1-gram (直前1語) と 2-gram (直前2語) を
-    約 7:3 の比率で切り替えて使う実装。
-
-    - markov_dict: key = 'w1\\x1fw2' -> [w3,...]  (2-gram 仮辞書)
-    - markov1: key = 'w2' -> [w3,...]            (1-gram 集約, 仮辞書から作成)
-    - brain: 保存は従来の 2-gram ('w1\\x1fw2' keys) のまま
-    - brain1: brain を集約して作る 1-gram 相当の map（読み込み/保存は変更しない）
+    3語の履歴を使う3次を優先し、2次・1次へ段階的にフォールバックする。
+    保存済みの2語履歴データは2次モデルとしてそのまま利用する。
     """
-    if not words or len(words) < 3:
+    if not words or len(words) < 2:
         return "（材料がありません）"
+
+    brain = normalize_brain(brain)
 
     def pick_next_word_from_list(word_list):
         if not word_list:
@@ -1066,84 +1204,120 @@ def generate_markov(words, brain):
             attempts += 1
         return candidate
 
-    # --------
-    # 2-gram の仮辞書を作る（従来どおり、NG/URL/記号のトリプレットは除外）
-    markov2 = {}
-    for i in range(len(words) - 2):
-        a, b, c = words[i], words[i+1], words[i+2]
-        if NG_PATTERN.search(a) or NG_PATTERN.search(b) or NG_PATTERN.search(c):
-            continue
-        if contains_http_scheme(a) or contains_http_scheme(b) or contains_http_scheme(c):
-            continue
-        if is_symbol(a) or is_symbol(b) or is_symbol(c):
-            continue
-        key2 = f"{a}\x1f{b}"
-        markov2.setdefault(key2, []).append(c)
+    def pick_next_word_from_counts(word_counts):
+        if not word_counts:
+            return ""
 
-    # --------
-    # 1-gram 集約を内部で作る（markov2 -> markov1）
+        def weighted_choice():
+            return random.choices(
+                list(word_counts.keys()),
+                weights=list(word_counts.values()),
+                k=1
+            )[0]
+
+        candidate = weighted_choice()
+        if is_symbol(candidate) and random.random() < 0.6:
+            candidate = weighted_choice()
+        attempts = 0
+        while NG_PATTERN.search(candidate) and attempts < 5:
+            candidate = weighted_choice()
+            attempts += 1
+        return candidate
+
     markov1 = {}
-    for key2, lst in markov2.items():
-        # key2 = "w1\x1fw2" -> w2 をキーに集約
-        try:
-            _, w2 = key2.split('\x1f', 1)
-        except ValueError:
-            continue
-        markov1.setdefault(w2, []).extend(lst)
+    markov2 = {}
+    markov3 = {}
 
-    # --------
-    # brain からも内部的に 1-gram 集約を作る（brain keys の形式は "w1\x1fw2"）
+    def valid_sequence(sequence):
+        return all(
+            not NG_PATTERN.search(word)
+            and not contains_http_scheme(word)
+            and not is_symbol(word)
+            for word in sequence
+        )
+
+    for i in range(len(words) - 1):
+        sequence = words[i:i + 2]
+        if valid_sequence(sequence):
+            markov1.setdefault(sequence[0], []).append(sequence[1])
+
+    for i in range(len(words) - 2):
+        sequence = words[i:i + 3]
+        if valid_sequence(sequence):
+            key2 = f"{sequence[0]}\x1f{sequence[1]}"
+            markov2.setdefault(key2, []).append(sequence[2])
+
+    for i in range(len(words) - 3):
+        sequence = words[i:i + 4]
+        if valid_sequence(sequence):
+            key3 = f"{sequence[0]}\x1f{sequence[1]}\x1f{sequence[2]}"
+            markov3.setdefault(key3, []).append(sequence[3])
+
     brain1 = {}
-    for key2, lst in brain.items():
-        # key2 期待: "w1\x1fw2"
-        try:
-            _, w2 = key2.split('\x1f', 1)
-        except Exception:
-            continue
-        brain1.setdefault(w2, []).extend(lst)
+    brain2 = {}
+    brain3 = {}
+    for context, word_counts in brain.items():
+        context_words = context.split('\x1f')
+        if len(context_words) == 3:
+            brain3[context] = word_counts
+        if len(context_words) >= 2:
+            key2 = '\x1f'.join(context_words[-2:])
+            aggregated = brain2.setdefault(key2, {})
+            for word, count in word_counts.items():
+                aggregated[word] = aggregated.get(word, 0) + count
+        if context_words:
+            aggregated = brain1.setdefault(context_words[-1], {})
+            for word, count in word_counts.items():
+                aggregated[word] = aggregated.get(word, 0) + count
 
-    # --------
-    # 目標文字数をランダムに決定（20~40文字）
     target_length = random.randint(20, 40)
 
-    # 開始ペアの選び方：まず markov2 に候補があればそこから、なければ words からランダムスタート
-    if markov2:
-        start_key = random.choice(list(markov2.keys()))
-        w_prev, w_curr = start_key.split('\x1f')
-        generated = w_prev + w_curr
+    start3_keys = set(markov3) | set(brain3)
+    start2_keys = set(markov2) | set(brain2)
+    if start3_keys:
+        w1, w2, w3 = random.choice(list(start3_keys)).split('\x1f')
+        generated = w1 + w2 + w3
+    elif start2_keys:
+        w2, w3 = random.choice(list(start2_keys)).split('\x1f')
+        w1 = ""
+        generated = w2 + w3
+    elif len(words) >= 3:
+        start_idx = random.randint(0, len(words) - 3)
+        w1, w2, w3 = words[start_idx:start_idx + 3]
+        generated = w1 + w2 + w3
     else:
-        start_idx = random.randint(0, len(words) - 2)
-        w_prev = words[start_idx]
-        w_curr = words[start_idx + 1]
-        generated = w_prev + w_curr
+        w1 = ""
+        w2 = ""
+        w3 = words[0]
+        generated = w3
 
-    # ここで混合比を設定（1-gram : 2-gram = 7 : 3）
-    PROB_1GRAM = 0.4
-
-    # 目標文字数に達するまでループ
     while len(generated) < target_length:
-        found_next = ""
         mode_roll = random.random()
+        requested_order = 3 if mode_roll < 0.8 else (2 if mode_roll < 0.95 else 1)
+        found_next = ""
 
-        if mode_roll < PROB_1GRAM:
-            # --- 1-gram モード ---
-            # 1) brain1 を優先 (存在すれば)
-            if w_curr in brain1 and brain1.get(w_curr):
-                found_next = random.choice(brain1[w_curr])
-            # 2) なければ markov1 を参照
-            if not found_next and w_curr in markov1:
-                found_next = pick_next_word_from_list(markov1[w_curr])
-        else:
-            # --- 2-gram モード ---
-            key2 = f"{w_prev}\x1f{w_curr}"
-            # 1) brain(2-gram) を優先（従来の「助詞のとき brain 優先」ロジックは保持したい場合はここで追加可）
-            if key2 in brain and brain.get(key2):
-                found_next = random.choice(brain[key2])
-            # 2) なければ markov2 を参照
-            if not found_next and key2 in markov2:
-                found_next = pick_next_word_from_list(markov2[key2])
+        for order in range(requested_order, 0, -1):
+            if order == 3 and w1 and w2:
+                context = f"{w1}\x1f{w2}\x1f{w3}"
+                if brain3.get(context):
+                    found_next = pick_next_word_from_counts(brain3[context])
+                if not found_next and markov3.get(context):
+                    found_next = pick_next_word_from_list(markov3[context])
+            elif order == 2 and w2:
+                context = f"{w2}\x1f{w3}"
+                if brain2.get(context):
+                    found_next = pick_next_word_from_counts(brain2[context])
+                if not found_next and markov2.get(context):
+                    found_next = pick_next_word_from_list(markov2[context])
+            elif order == 1:
+                if brain1.get(w3):
+                    found_next = pick_next_word_from_counts(brain1[w3])
+                if not found_next and markov1.get(w3):
+                    found_next = pick_next_word_from_list(markov1[w3])
 
-        # フォールバック：どちらもダメなら words 全体から（ただし NG 除外は pick_next_word_from_list が行う）
+            if found_next:
+                break
+
         if not found_next:
             found_next = pick_next_word_from_list(words)
 
@@ -1158,8 +1332,7 @@ def generate_markov(words, brain):
         # 追加
         generated += found_next
 
-        # 状態遷移（2-gram 状態）
-        w_prev, w_curr = w_curr, found_next
+        w1, w2, w3 = w2, w3, found_next
 
         # 終端文字で自然に終了
         if any(found_next.endswith(s) for s in ["。", "！", "？", "w", "…"]):
@@ -1221,6 +1394,8 @@ async def get_minamitorishima_weather_raw():
 # 🚀 メイン処理
 # ================================
 async def main():
+    global _brain_needs_save
+
     try:
         print("=== API Connection Check ===")
         
@@ -1385,14 +1560,18 @@ async def main():
             post_clean_size = len(brain)
             
             print(f"🧹 クリーニング: {pre_clean_size} → {post_clean_size} 語彙")
+            brain, pruned_today = prune_brain_candidates_during_window(brain)
+            if pruned_today:
+                _brain_needs_save = True
             
             # ✅ ここで await を使用して保存完了を待つ
             print(f"💾 Google Drive に脳を保存中...")
             save_success = await save_brain_to_drive(drive, brain)
             
             if save_success:
+                _brain_needs_save = False
                 vocabulary_count = len(brain)
-                connection_count = sum(len(v) for v in brain.values())
+                connection_count = sum(sum(v.values()) for v in brain.values())
                 
                 print(f"✅ 脳の更新が完了しました！")
                 print(f"📊 語彙数(単語の種類): {vocabulary_count}")
@@ -1401,6 +1580,18 @@ async def main():
                 print(f"⚠️ 脳の保存に失敗しましたが、生成は続行します")
         else:
             print("⚠️ 形態素解析結果が空です")
+            pruned_today = False
+            if brain:
+                brain, pruned_today = prune_brain_candidates_during_window(brain)
+            if pruned_today:
+                _brain_needs_save = True
+            if _brain_needs_save:
+                print("💾 整理した脳データをGoogle Driveに保存中...")
+                save_success = await save_brain_to_drive(drive, brain)
+                if save_success:
+                    _brain_needs_save = False
+                else:
+                    print("⚠️ Google Driveへの保存に失敗しました")
         
         # マルコフ連鎖による文章生成
         output_text = generate_markov(all_words, brain)
@@ -1415,8 +1606,12 @@ async def main():
         # 最終投稿
         print("👉 Misskeyに最終投稿します...")
         try:
+            post_text = output_text.strip()
+            if is_manual_execution():
+                post_text = f"【手動実行】\n{post_text}"
+
             res_data = await mk.request('notes/create', {
-                'text': output_text.strip()[:110],
+                'text': post_text[:110],
                 'visibility': 'home'
             })
             note_id = res_data.get('createdNote', {}).get('id') if isinstance(res_data, dict) else "N/A"
