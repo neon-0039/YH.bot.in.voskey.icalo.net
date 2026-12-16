@@ -5,6 +5,7 @@ import json
 import time
 import random
 import re
+import unicodedata
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional
 import hashlib
@@ -63,9 +64,105 @@ particles = ["が", "の", "を", "と", "に", "から", "は", "も", "で"]
 # NGパターンとユーティリティ
 NG_PATTERN = re.compile(r'マルコフ|おみくじ|タイムライン|@|#|死|ほのか|イラマ')
 
+def is_emoji_base(character: str) -> bool:
+    codepoint = ord(character)
+    if 0x1F3FB <= codepoint <= 0x1F3FF or 0x1F1E6 <= codepoint <= 0x1F1FF:
+        return False
+
+    return (
+        0x1F000 <= codepoint <= 0x1FAFF
+        or 0x2600 <= codepoint <= 0x27BF
+        or codepoint in {
+            0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139,
+            0x2194, 0x2195, 0x2196, 0x2197, 0x2198, 0x2199,
+            0x21A9, 0x21AA, 0x231A, 0x231B, 0x2328, 0x23CF,
+            0x23E9, 0x23EA, 0x23EB, 0x23EC, 0x23ED, 0x23EE,
+            0x23EF, 0x23F0, 0x23F1, 0x23F2, 0x23F3, 0x23F8,
+            0x23F9, 0x23FA, 0x24C2, 0x25AA, 0x25AB, 0x25B6,
+            0x25C0, 0x25FB, 0x25FC, 0x25FD, 0x25FE, 0x2934,
+            0x2935, 0x2B05, 0x2B06, 0x2B07, 0x2B1B, 0x2B1C,
+            0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299,
+        }
+    )
+
+
+def consume_emoji_extensions(text: str, index: int) -> int:
+    while index < len(text):
+        codepoint = ord(text[index])
+        category = unicodedata.category(text[index])
+        if (
+            codepoint in (0xFE0E, 0xFE0F, 0x20E3)
+            or 0x1F3FB <= codepoint <= 0x1F3FF
+            or 0xE0020 <= codepoint <= 0xE007F
+            or category in ("Mn", "Me")
+        ):
+            index += 1
+        else:
+            break
+    return index
+
+
+def match_unicode_emoji(text: str, start: int) -> Optional[str]:
+    if start >= len(text):
+        return None
+
+    character = text[start]
+    codepoint = ord(character)
+
+    if character in "#*0123456789":
+        end = start + 1
+        if end < len(text) and ord(text[end]) == 0xFE0F:
+            end += 1
+        if end < len(text) and ord(text[end]) == 0x20E3:
+            return text[start:end + 1]
+
+    if 0x1F1E6 <= codepoint <= 0x1F1FF:
+        end = start + 1
+        if end < len(text) and 0x1F1E6 <= ord(text[end]) <= 0x1F1FF:
+            return text[start:end + 1]
+        return None
+
+    if not is_emoji_base(character):
+        return None
+
+    end = consume_emoji_extensions(text, start + 1)
+    while end + 1 < len(text) and ord(text[end]) == 0x200D and is_emoji_base(text[end + 1]):
+        end = consume_emoji_extensions(text, end + 2)
+
+    return text[start:end]
+
+
+def is_unicode_emoji_token(text: str) -> bool:
+    return match_unicode_emoji(text, 0) == text
+
+
+def split_text_and_emojis(text: str):
+    segments = []
+    text_start = 0
+    index = 0
+
+    while index < len(text):
+        emoji = match_unicode_emoji(text, index)
+        if emoji:
+            if text_start < index:
+                segments.append((text[text_start:index], False))
+            segments.append((emoji, True))
+            index += len(emoji)
+            text_start = index
+        else:
+            index += 1
+
+    if text_start < len(text):
+        segments.append((text[text_start:], False))
+    return segments
+
+
 def is_symbol(s: str) -> bool:
     """記号判定（元実装と同等の判定）"""
-    return not bool(re.search(r'[a-zA-Z0-9\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uFF65-\uFF9F]', s))
+    return (
+        not is_unicode_emoji_token(s)
+        and not bool(re.search(r'[a-zA-Z0-9\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uFF65-\uFF9F]', s))
+    )
 
 def contains_http_scheme(text: str) -> bool:
     """明示的に http:// または https:// が含まれているか"""
@@ -84,8 +181,12 @@ def contains_forbidden_in_post(text: str) -> bool:
         return False
     if contains_http_scheme(text):
         return True
-    # 明示的に @ または # が含まれていたら破棄
-    if '@' in text or '#' in text:
+    text_without_emojis = ''.join(
+        segment for segment, is_emoji in split_text_and_emojis(text)
+        if not is_emoji
+    )
+    # 絵文字の一部ではない '@' または '#' が含まれていたら破棄
+    if '@' in text_without_emojis or '#' in text_without_emojis:
         return True
     return False
 
@@ -133,6 +234,7 @@ def initialize_api_keys():
 api_config = initialize_api_keys()
 current_key = api_config["currentKey"]
 DAILY_BRAIN_CANDIDATE_LIMIT = 100
+CONTEXT_SEPARATOR = " "
 _last_brain_prune_date = None
 _brain_needs_save = False
 
@@ -159,16 +261,21 @@ def get_tagger():
     return _tagger
 
 def tokenize_with_fugashi(text):
-    """Fugashiを使用して日本語のテキストを形態素解析"""
+    """日本語を形態素解析し、Unicode絵文字は一まとまりの語として保持する"""
     try:
         tagger = get_tagger()
         words = []
-        
-        for word in tagger(text):
-            surface = word.surface
-            if surface.strip():
-                words.append(surface)
-        
+
+        for segment, is_emoji in split_text_and_emojis(text):
+            if is_emoji:
+                words.append(segment)
+                continue
+
+            for word in tagger(segment):
+                surface = word.surface
+                if surface.strip():
+                    words.append(surface)
+
         return words
     except Exception as e:
         print(f"形態素解析エラー: {str(e)}")
@@ -176,9 +283,14 @@ def tokenize_with_fugashi(text):
         return simple_tokenize(text)
 
 def simple_tokenize(text):
-    """フォールバック用の単純な分割"""
+    """フォールバック用の分割。Unicode絵文字は元のまとまりで保持する"""
     regex = r'[\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF]+|[\uFF65-\uFF9F]+|[a-zA-Z0-9]+|[、！？…]'
-    words = re.findall(regex, text)
+    words = []
+    for segment, is_emoji in split_text_and_emojis(text):
+        if is_emoji:
+            words.append(segment)
+        else:
+            words.extend(re.findall(regex, segment))
     return words
 
 # ================================
@@ -263,7 +375,7 @@ async def get_drive_auth():
 # ================================
 # 🤖 Gemini問い合わせ
 # ================================
-async def ask_gemini(prompt):
+async def ask_gemini(prompt, conversation_contents=None, system_instruction=None):
     model_priority = [
         "gemini-3.1-flash-lite-preview",
         "gemini-3.1-flash-preview",
@@ -305,12 +417,16 @@ async def ask_gemini(prompt):
             response = requests.post(
                 url,
                 json={
-                    "contents": [
+                    "contents": conversation_contents if conversation_contents is not None else [
                         {
                             "role": "user",
                             "parts": [{"text": prompt}]
                         }
-                    ]
+                    ],
+                    **(
+                        {"systemInstruction": {"parts": [{"text": system_instruction}]}}
+                        if system_instruction else {}
+                    )
                 },
                 headers={"Content-Type": "application/json"}
             )
@@ -362,6 +478,34 @@ async def check_visibility(note):
     
     return True
 
+
+def build_gemini_conversation(history_notes, current_note, current_text, my_id):
+    contents = [{
+        "role": "user",
+        "parts": [{"text": "以下は時系列順の会話です。最後の発言に返信してください。"}]
+    }]
+    conversation_notes = list(history_notes) + [current_note]
+
+    for note in conversation_notes:
+        user = note.get('user') or {}
+        role = "model" if user.get('id') == my_id else "user"
+        username = user.get('username') or ("ボット" if role == "model" else "ユーザー")
+        text = current_text if note.get('id') == current_note.get('id') else (note.get('text') or "").strip()
+        if not text:
+            continue
+
+        message = f"{username}: {text}"
+        if contents[-1]["role"] == role:
+            contents[-1]["parts"][0]["text"] += f"\n{message}"
+        else:
+            contents.append({
+                "role": role,
+                "parts": [{"text": message}]
+            })
+
+    return contents
+
+
 # ================================
 # 🤝 フォロバ & リムバ
 # ================================
@@ -409,7 +553,7 @@ async def handle_mentions(mk_client, me):
         
         reply_text = ""
         
-        if note.get('user', {}).get('isBot') or note.get('user', {}).get('id') == me.get('id') or note.get('myReplyId') or (note.get('repliesCount') and note.get('repliesCount') > 0):
+        if note.get('user', {}).get('isBot') or note.get('user', {}).get('id') == me.get('id') or note.get('myReplyId'):
             continue
         
         user_input = (note.get('text') or "").replace(f"@{me.get('username')}", "").strip()
@@ -446,13 +590,33 @@ async def handle_mentions(mk_client, me):
         # 通常会話
         else:
             print("💬 通常会話モード起動")
-            reply_prompt = f"""{config['characterSetting']}
-相手の言葉: {user_input} これに対して、90文字以内で返信してください。
--ユーザーのことは「マスター」と呼んでください！
-^メンションと「@」は使用禁止。です"""
+            history_notes = []
+            if note.get('replyId'):
+                history_notes = await mk_client.request(
+                    'notes/conversation',
+                    {'noteId': note.get('id'), 'limit': 3}
+                )
+                if not isinstance(history_notes, list):
+                    raise ValueError("notes/conversation returned an unexpected response")
+                history_notes = list(reversed(history_notes))
+
+            conversation_contents = build_gemini_conversation(
+                history_notes,
+                note,
+                user_input,
+                me.get('id')
+            )
+            reply_instructions = f"""相手のことは「マスター」と呼び、直近の会話の流れを踏まえて最後の発言に90文字以内で返信してください。
+-「マスター」への返答として自然に続けてください。
+- AI・ボット・システム・プロンプトなどの舞台裏や、会話を分析していることには触れず、会話の中の相手として自然に返してください。
+-メンションと「@」は使用禁止。"""
             
             await asyncio.sleep(10)
-            reply_text = await ask_gemini(reply_prompt)
+            reply_text = await ask_gemini(
+                "",
+                conversation_contents=conversation_contents,
+                system_instruction=f"{config['characterSetting']}\n{reply_instructions}"
+            )
         
         # 共通の送信処理
         await mk_client.request('notes/create', {
@@ -616,18 +780,21 @@ async def load_brain_from_drive(drive):
             parsed = json.loads(raw_data.strip())
             if (
                 isinstance(parsed, dict)
-                and parsed.get("version") == 5
+                and parsed.get("version") in (5, 6)
                 and isinstance(parsed.get("data"), dict)
             ):
                 stored_data = parsed["data"]
+                stored_separator = '\x1f' if parsed.get("version") == 5 else CONTEXT_SEPARATOR
                 is_third_order = all(
-                    isinstance(key, str) and len(key.split('\x1f')) == 3
+                    isinstance(key, str) and len(key.split(stored_separator)) == 3
                     for key in stored_data
                 )
                 if is_third_order:
                     brain_data = normalize_brain(stored_data)
                     _last_brain_prune_date = parsed.get("last_prune_date")
-                    _brain_needs_save = brain_data != stored_data
+                    _brain_needs_save = (
+                        parsed.get("version") != 6 or brain_data != stored_data
+                    )
                     print(
                         f"✅ 3次脳データを読み込みました。"
                         f"組み合わせ数: {len(brain_data)}"
@@ -657,6 +824,10 @@ def normalize_brain(brain):
         return normalized
 
     for key, candidates in brain.items():
+        if not isinstance(key, str):
+            continue
+        key = key.replace('\x1f', CONTEXT_SEPARATOR)
+
         if isinstance(candidates, list):
             counts = {}
             for candidate in candidates:
@@ -705,7 +876,7 @@ def prune_brain_candidates_during_window(brain):
 
 def learn_brain(brain, words):
     """
-    brain のキーは直前3語を ASCII unit separator で連結した文字列。
+    brain のキーは直前3語を空白で連結した文字列。
     候補語ごとの出現回数を記録する。
 
     変更点:
@@ -731,7 +902,7 @@ def learn_brain(brain, words):
         if any(is_symbol(word) for word in (w1, w2, w3, w4)):
             continue
         
-        key = f"{w1}\x1f{w2}\x1f{w3}"
+        key = CONTEXT_SEPARATOR.join((w1, w2, w3))
         
         if key not in brain:
             brain[key] = {}
@@ -753,7 +924,7 @@ async def save_brain_to_drive(drive, brain):
         brain = normalize_brain(brain)
         # 新形式としてラップして保存する
         payload_obj = {
-            "version": 5,
+            "version": 6,
             "last_prune_date": _last_brain_prune_date,
             "data": brain
         }
@@ -1083,8 +1254,12 @@ async def generate_weather_report(mode, locations):
 # 🧹 脳クリーニング
 # ================================
 def is_valid_brain_word(word):
+    if not isinstance(word, str):
+        return False
+    if is_unicode_emoji_token(word):
+        return True
+
     return (
-        isinstance(word, str) and
         '\n' not in word and
         '\\n' not in word and
         '　' not in word and
@@ -1128,6 +1303,10 @@ def clean_brain(brain):
     keys_to_delete = []
     
     for key in list(brain.keys()):
+        key_without_emoji = CONTEXT_SEPARATOR.join(
+            word for word in key.split(CONTEXT_SEPARATOR)
+            if not is_unicode_emoji_token(word)
+        )
         is_invalid_key = (
             '\n' in key or
             '\\n' in key or
@@ -1157,7 +1336,7 @@ def clean_brain(brain):
             bool(re.search(r'\?{3,}', key)) or
             bool(re.match(r'^:[a-zA-Z0-9_]+:$', key)) or
             bool(re.search(r':[a-zA-Z0-9_]+:', key)) or
-            bool(re.search(r'[^\u0000-\u0039\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uFF65-\uFF9F\s、。！？w…ー・]', key)) or
+            bool(re.search(r'[^\u0000-\u0039\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uFF65-\uFF9F\s、。！？w…ー・]', key_without_emoji)) or
             '_' in key or
             bool(re.match(r'^[:＿]+$', key)) or
             bool(re.search(r'emoji|code|image|html', key, re.IGNORECASE))
@@ -1244,24 +1423,24 @@ def generate_markov(words, brain):
     for i in range(len(words) - 2):
         sequence = words[i:i + 3]
         if valid_sequence(sequence):
-            key2 = f"{sequence[0]}\x1f{sequence[1]}"
+            key2 = CONTEXT_SEPARATOR.join(sequence[:2])
             markov2.setdefault(key2, []).append(sequence[2])
 
     for i in range(len(words) - 3):
         sequence = words[i:i + 4]
         if valid_sequence(sequence):
-            key3 = f"{sequence[0]}\x1f{sequence[1]}\x1f{sequence[2]}"
+            key3 = CONTEXT_SEPARATOR.join(sequence[:3])
             markov3.setdefault(key3, []).append(sequence[3])
 
     brain1 = {}
     brain2 = {}
     brain3 = {}
     for context, word_counts in brain.items():
-        context_words = context.split('\x1f')
+        context_words = context.split(CONTEXT_SEPARATOR)
         if len(context_words) == 3:
             brain3[context] = word_counts
         if len(context_words) >= 2:
-            key2 = '\x1f'.join(context_words[-2:])
+            key2 = CONTEXT_SEPARATOR.join(context_words[-2:])
             aggregated = brain2.setdefault(key2, {})
             for word, count in word_counts.items():
                 aggregated[word] = aggregated.get(word, 0) + count
@@ -1275,10 +1454,10 @@ def generate_markov(words, brain):
     start3_keys = set(markov3) | set(brain3)
     start2_keys = set(markov2) | set(brain2)
     if start3_keys:
-        w1, w2, w3 = random.choice(list(start3_keys)).split('\x1f')
+        w1, w2, w3 = random.choice(list(start3_keys)).split(CONTEXT_SEPARATOR)
         generated = w1 + w2 + w3
     elif start2_keys:
-        w2, w3 = random.choice(list(start2_keys)).split('\x1f')
+        w2, w3 = random.choice(list(start2_keys)).split(CONTEXT_SEPARATOR)
         w1 = ""
         generated = w2 + w3
     elif len(words) >= 3:
@@ -1298,13 +1477,13 @@ def generate_markov(words, brain):
 
         for order in range(requested_order, 0, -1):
             if order == 3 and w1 and w2:
-                context = f"{w1}\x1f{w2}\x1f{w3}"
+                context = CONTEXT_SEPARATOR.join((w1, w2, w3))
                 if brain3.get(context):
                     found_next = pick_next_word_from_counts(brain3[context])
                 if not found_next and markov3.get(context):
                     found_next = pick_next_word_from_list(markov3[context])
             elif order == 2 and w2:
-                context = f"{w2}\x1f{w3}"
+                context = CONTEXT_SEPARATOR.join((w2, w3))
                 if brain2.get(context):
                     found_next = pick_next_word_from_counts(brain2[context])
                 if not found_next and markov2.get(context):
