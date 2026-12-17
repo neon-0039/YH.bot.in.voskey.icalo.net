@@ -1652,7 +1652,10 @@ async def main():
                         except:
                             return response.text
                     else:
-                        raise Exception(f"API Error {response.status_code}: {response.text[:100]}")
+                        raise Exception(
+                            f"API Error {response.status_code} [{path}]: "
+                            f"{response.text[:300]}"
+                        )
                 
                 except Exception as e:
                     raise e
@@ -1731,11 +1734,35 @@ async def main():
         
         # タイムライン取得
         print("👉 タイムラインを取得します...")
-        tl_raw = await mk.request('notes/timeline', {'limit': 200})
-        tl = tl_raw if isinstance(tl_raw, list) else (tl_raw.get('notes') or [])
+        tl = []
+        until_id = None
+        seen_note_ids = set()
 
-        PRIMARY_TL_LIMIT = 72
-        RANDOM_ADDITIONAL_COUNT = 48
+        for batch_index in range(3):
+            payload = {'limit': 72}
+            if until_id:
+                payload['untilId'] = until_id
+
+            tl_raw = await mk.request('notes/timeline', payload)
+            batch = tl_raw if isinstance(tl_raw, list) else (tl_raw.get('notes') or [])
+            if not isinstance(batch, list) or not batch:
+                break
+
+            print(f"【TL取得】{batch_index + 1}回目: {len(batch)}件")
+            for note in batch:
+                note_id = note.get('id')
+                if note_id and note_id in seen_note_ids:
+                    continue
+                if note_id:
+                    seen_note_ids.add(note_id)
+                tl.append(note)
+
+            if len(batch) < 72:
+                break
+            oldest_id = batch[-1].get('id')
+            if not oldest_id or oldest_id == until_id:
+                break
+            until_id = oldest_id
 
         def is_learning_eligible_note(note):
             text = note.get('text') or ""
@@ -1749,21 +1776,10 @@ async def main():
                 return False
             return True
 
-        primary_notes = tl[:PRIMARY_TL_LIMIT]
-        random_candidates = tl[PRIMARY_TL_LIMIT:200]
-        random_candidates = [
-            note for note in random_candidates
+        selected_notes = [
+            note for note in tl
             if is_learning_eligible_note(note)
         ]
-        random_notes = random.sample(
-            random_candidates,
-            min(RANDOM_ADDITIONAL_COUNT, len(random_candidates))
-        )
-
-        selected_notes = [
-            note for note in primary_notes
-            if is_learning_eligible_note(note)
-        ] + random_notes
 
         all_texts = []
         
@@ -1777,10 +1793,7 @@ async def main():
             if cleaned_text.strip():
                 all_texts.append(cleaned_text)
 
-        print(
-            f"【TL抽出】上位72件から {sum(1 for n in primary_notes if is_learning_eligible_note(n))}件、"
-            f"73〜200件目からランダム {len(random_notes)}件を学習します"
-        )
+        print(f"【TL抽出】重複除外後の合計 {len(tl)}件から有効な投稿を学習します")
         print(f"【収集完了】有効なテキスト: {len(all_texts)}件")
         
         # 形態素解析して単語分割
