@@ -1128,7 +1128,7 @@ locations_group_b = {
         {"name": "石垣市", "lat": 24.34, "lon": 124.16},
         {"name": "奄美市", "lat": 28.37, "lon": 129.48},
         {"name": "南鳥島", "lat": 24.28, "lon": 153.98},
-        {"name": "��笠原諸島", "lat": 27.09, "lon": 142.19}
+        {"name": "小笠原諸島", "lat": 27.09, "lon": 142.19}
     ],
     "南極": [
         {"name": "昭和基地", "lat": -69.00, "lon": 39.58}
@@ -1245,7 +1245,8 @@ async def generate_weather_report(mode, locations):
                     report += f"{loc['name']}: {am_emoji}{am_temp}℃→{pm_emoji}{pm_temp}℃ ({day_prob}%)\n"
                 except (IndexError, KeyError, OverflowError, TypeError, ValueError) as e:
                     print(f"⚠️ {loc.get('name', '名称不明')}の天気データを利用できません: {e}")
-                    report += f"{loc.get('name', '名称不明')}: 取得不可\n"
+                    error_text = str(e).strip() or "取得不可"
+                    report += f"{loc.get('name', '名称不明')}: {error_text}\n"
                 current_index += 1
             report += "\n"
     
@@ -1371,10 +1372,17 @@ def generate_markov(words, brain):
     3語の履歴を使う3次を優先し、2次・1次へ段階的にフォールバックする。
     保存済みの2語履歴データは2次モデルとしてそのまま利用する。
     """
-    if not words or len(words) < 2:
+    brain = normalize_brain(brain)
+    if not brain:
         return "（材料がありません）"
 
-    brain = normalize_brain(brain)
+    brain_candidates = [
+        candidate
+        for word_counts in brain.values()
+        for candidate in word_counts.keys()
+    ]
+    if not brain_candidates:
+        return "（材料がありません）"
 
     def pick_next_word_from_list(word_list):
         if not word_list:
@@ -1408,35 +1416,6 @@ def generate_markov(words, brain):
             attempts += 1
         return candidate
 
-    markov1 = {}
-    markov2 = {}
-    markov3 = {}
-
-    def valid_sequence(sequence):
-        return all(
-            not NG_PATTERN.search(word)
-            and not contains_http_scheme(word)
-            and not is_symbol(word)
-            for word in sequence
-        )
-
-    for i in range(len(words) - 1):
-        sequence = words[i:i + 2]
-        if valid_sequence(sequence):
-            markov1.setdefault(sequence[0], []).append(sequence[1])
-
-    for i in range(len(words) - 2):
-        sequence = words[i:i + 3]
-        if valid_sequence(sequence):
-            key2 = CONTEXT_SEPARATOR.join(sequence[:2])
-            markov2.setdefault(key2, []).append(sequence[2])
-
-    for i in range(len(words) - 3):
-        sequence = words[i:i + 4]
-        if valid_sequence(sequence):
-            key3 = CONTEXT_SEPARATOR.join(sequence[:3])
-            markov3.setdefault(key3, []).append(sequence[3])
-
     brain1 = {}
     brain2 = {}
     brain3 = {}
@@ -1454,62 +1433,120 @@ def generate_markov(words, brain):
             for word, count in word_counts.items():
                 aggregated[word] = aggregated.get(word, 0) + count
 
+    def find_similar_brain2(context_words):
+        exact_context = CONTEXT_SEPARATOR.join(context_words[-2:])
+        if brain2.get(exact_context):
+            return brain2[exact_context]
+
+        target = context_words[-2:]
+        candidates = []
+        for context, word_counts in brain2.items():
+            parts = context.split(CONTEXT_SEPARATOR)
+            if len(parts) != 2 or not word_counts:
+                continue
+            score = 0
+            if parts[-1] == target[-1]:
+                score += 3
+            if parts[0] == target[0]:
+                score += 2
+            score += sum(1 for word in target if word in parts)
+            if score:
+                candidates.append((score, context, word_counts))
+
+        if not candidates:
+            return {}
+
+        _, _, word_counts = max(candidates, key=lambda item: (item[0], sum(item[2].values())))
+        return word_counts
+
+    def pick_from_brain1(word):
+        if brain1.get(word):
+            return pick_next_word_from_counts(brain1[word])
+        return ""
+
+    def pick_from_brain2(context_words):
+        word_counts = find_similar_brain2(context_words)
+        if word_counts:
+            return pick_next_word_from_counts(word_counts)
+        return ""
+
     target_length = random.randint(20, 40)
 
-    start3_keys = set(markov3) | set(brain3)
-    start2_keys = set(markov2) | set(brain2)
-    if start3_keys:
-        w1, w2, w3 = random.choice(list(start3_keys)).split(CONTEXT_SEPARATOR)
+    def is_bad_sentence_start(word):
+        if not isinstance(word, str):
+            return True
+        bad_starts = {
+            "たら", "に", "を", "が", "は", "も", "で", "と", "へ",
+            "から", "まで", "より", "ので", "のに", "けど", "けれど",
+            "けれども", "ても", "でも", "たり", "ながら", "ば", "なら",
+        }
+        return word in bad_starts or word.startswith(("たら", "ば"))
+
+    def is_sentence_start_context(context_words):
+        if not context_words:
+            return False
+        if is_bad_sentence_start(context_words[0]):
+            return False
+        if any(is_bad_sentence_start(word) for word in context_words):
+            return False
+        return True
+
+    usable_brain3_starts = [
+        context for context in brain3
+        if is_sentence_start_context(context.split(CONTEXT_SEPARATOR))
+    ]
+    usable_brain2_starts = [
+        context for context in brain2
+        if is_sentence_start_context(context.split(CONTEXT_SEPARATOR))
+    ]
+    usable_brain1_starts = [
+        word for word in brain1
+        if not is_bad_sentence_start(word)
+    ]
+
+    if usable_brain3_starts:
+        w1, w2, w3 = random.choice(usable_brain3_starts).split(CONTEXT_SEPARATOR)
         generated = w1 + w2 + w3
-    elif start2_keys:
-        w2, w3 = random.choice(list(start2_keys)).split(CONTEXT_SEPARATOR)
+    elif usable_brain2_starts:
+        w2, w3 = random.choice(usable_brain2_starts).split(CONTEXT_SEPARATOR)
         w1 = ""
         generated = w2 + w3
-    elif len(words) >= 3:
-        start_idx = random.randint(0, len(words) - 3)
-        w1, w2, w3 = words[start_idx:start_idx + 3]
-        generated = w1 + w2 + w3
-    else:
+    elif usable_brain1_starts:
         w1 = ""
         w2 = ""
-        w3 = words[0]
+        w3 = random.choice(usable_brain1_starts)
         generated = w3
+    else:
+        return "（材料がありません）"
 
     while len(generated) < target_length:
         mode_roll = random.random()
         requested_order = 3 if mode_roll < 0.8 else (2 if mode_roll < 0.95 else 1)
         found_next = ""
 
-        for order in range(requested_order, 0, -1):
-            if order == 3 and w1 and w2:
-                context = CONTEXT_SEPARATOR.join((w1, w2, w3))
-                if brain3.get(context):
-                    found_next = pick_next_word_from_counts(brain3[context])
-                if not found_next and markov3.get(context):
-                    found_next = pick_next_word_from_list(markov3[context])
-            elif order == 2 and w2:
-                context = CONTEXT_SEPARATOR.join((w2, w3))
-                if brain2.get(context):
-                    found_next = pick_next_word_from_counts(brain2[context])
-                if not found_next and markov2.get(context):
-                    found_next = pick_next_word_from_list(markov2[context])
-            elif order == 1:
-                if brain1.get(w3):
-                    found_next = pick_next_word_from_counts(brain1[w3])
-                if not found_next and markov1.get(w3):
-                    found_next = pick_next_word_from_list(markov1[w3])
-
-            if found_next:
-                break
+        if requested_order == 3 and w1 and w2:
+            context = CONTEXT_SEPARATOR.join((w1, w2, w3))
+            if brain3.get(context):
+                found_next = pick_next_word_from_counts(brain3[context])
+            if not found_next:
+                found_next = pick_from_brain2((w2, w3))
+            if not found_next:
+                found_next = pick_from_brain1(w3)
+        elif requested_order == 2 and w2:
+            found_next = pick_from_brain2((w2, w3))
+            if not found_next:
+                found_next = pick_from_brain1(w3)
+        else:
+            found_next = pick_from_brain1(w3)
 
         if not found_next:
-            found_next = pick_next_word_from_list(words)
+            found_next = pick_next_word_from_list(brain_candidates)
 
         # 長い連続ひらがな・カタカナをスキップ（既存ロジック）
         if re.match(r'^[\u3040-\u309F]{8,}$|^[\u30A0-\u30FF]{8,}$', found_next):
             attempts = 0
             while attempts < 3 and re.match(r'^[\u3040-\u309F]{8,}$|^[\u30A0-\u30FF]{8,}$', found_next):
-                found_next = pick_next_word_from_list(words)
+                found_next = pick_next_word_from_list(brain_candidates)
                 attempts += 1
             # それでもダメならそのまま採用（既存と同様）
 
@@ -1694,29 +1731,56 @@ async def main():
         
         # タイムライン取得
         print("👉 タイムラインを取得します...")
-        tl_raw = await mk.request('notes/timeline', {'limit': 100})
+        tl_raw = await mk.request('notes/timeline', {'limit': 200})
         tl = tl_raw if isinstance(tl_raw, list) else (tl_raw.get('notes') or [])
-        
+
+        PRIMARY_TL_LIMIT = 72
+        RANDOM_ADDITIONAL_COUNT = 48
+
+        def is_learning_eligible_note(note):
+            text = note.get('text') or ""
+            if not text:
+                return False
+            if note.get('user', {}).get('id') == my_id or note.get('user', {}).get('isBot'):
+                return False
+            if contains_forbidden_in_post(text):
+                return False
+            if note.get('fileIds') or note.get('files'):
+                return False
+            return True
+
+        primary_notes = tl[:PRIMARY_TL_LIMIT]
+        random_candidates = tl[PRIMARY_TL_LIMIT:200]
+        random_candidates = [
+            note for note in random_candidates
+            if is_learning_eligible_note(note)
+        ]
+        random_notes = random.sample(
+            random_candidates,
+            min(RANDOM_ADDITIONAL_COUNT, len(random_candidates))
+        )
+
+        selected_notes = [
+            note for note in primary_notes
+            if is_learning_eligible_note(note)
+        ] + random_notes
+
         all_texts = []
         
         # 形態素解析前の前処理
-        for n in tl:
-            # 自分の投稿、ボット、URL/@/#含む投稿をスキップ（丸ごと破棄）
+        for n in selected_notes:
             text = n.get('text') or ""
-            if (not text or 
-                n.get('user', {}).get('id') == my_id or 
-                n.get('user', {}).get('isBot')):
-                continue
-            if contains_forbidden_in_post(text):
-                # 投稿に http(s) または @/# が含まれている場合、投稿を破棄（無視）
-                continue
             
             # 前処理：URL と :word: を除去
             cleaned_text = preprocess_text(text)
             
             if cleaned_text.strip():
                 all_texts.append(cleaned_text)
-        
+
+        print(
+            f"【TL抽出】上位72件から {sum(1 for n in primary_notes if is_learning_eligible_note(n))}件、"
+            f"73〜200件目からランダム {len(random_notes)}件を学習します"
+        )
         print(f"【収集完了】有効なテキスト: {len(all_texts)}件")
         
         # 形態素解析して単語分割
